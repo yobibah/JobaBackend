@@ -11,6 +11,7 @@ use App\Notifications\InscriptionsNotifications;
 use App\Notifications\PrestataireRatedNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -62,10 +63,20 @@ class UsersController extends Controller
                 'remember_token' => $token
             ]);
 
+            // Les routes prestataire identifient le compte par son token : on le garde synchronisé
+            $payload = $user->toArray();
+            $prestataire = Prestataire::where('email', $user->email)->first();
+            if ($prestataire) {
+                $prestataire->update(['token' => $token]);
+                $payload['typeCompte'] = 'prestataire';
+                $payload['profession'] = $prestataire->profession;
+                $payload['prestataire_id'] = $prestataire->id;
+            }
+
             return response()->json([
                 'status' => 'success',
                 'token' => $token,
-                'user' => $user
+                'user' => $payload
             ], 200);
         }
 
@@ -126,17 +137,23 @@ public function Prestalogin(Request $request)
             'longitude' => '',
             'latitude' => '',
             'numero' => '',
-            'status' => ''
+            'status' => 0
         ]);
         // $user->notify(new InscriptionsNotifications());
             // Mail::to($user->email)->send(new InscriptionMail($user));
+        try {
             Mail::to($user->email)->send(new InscriptionMail($user));
+        } catch (\Throwable $e) {
+            Log::error('Mail inscription : ' . $e->getMessage());
+        }
 
         $token = Str::random(60) . ',' . $user->id;
 
         $user->update([
             'remember_token' => $token
         ]);
+
+        $this->generateAndSendOtp($user);
 
         return response()->json([
             'status' => 'success',
@@ -215,25 +232,27 @@ public function Prestalogin(Request $request)
 
 public function nextSignup(Request $request)
     {
-        // Validation
-        $validator = Validator::make($request->all(),[
+        $validator = Validator::make($request->all(), [
             'token' => 'required|string',
             'adresse' => 'nullable|string',
             'longitude' => 'nullable|string',
             'latitude' => 'nullable|string',
-            'profile' => 'nullable|file|image',
-            'type' => 'nullable|string',
+            'profile' => 'nullable|file|image|max:5120',
+            'type' => 'nullable|in:client,prestataire',
             'metier' => 'nullable|string',
             'numero' => 'required|string',
             'autre' => 'nullable|string',
         ]);
 
-        if($validator->fails()){
-            Log::info($validator->errors()->all());
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => $validator->errors()->first(),
+            ], 422);
         }
+
         // Récupérer l'utilisateur via le token
         $user = User::where('remember_token', $request->token)->first();
-
         if (!$user) {
             return response()->json([
                 'success' => false,
@@ -241,68 +260,124 @@ public function nextSignup(Request $request)
             ], 404);
         }
 
-        // Vérifier si le prestataire existe déjà
-        if ($request->type === 'prestataire' && Prestataire::where('email', $user->email)->exists()) {
+        $type = $request->type === 'prestataire' ? 'prestataire' : 'client';
+
+        if ($type === 'prestataire' && Prestataire::where('email', $user->email)->exists()) {
             return response()->json([
                 'success' => false,
                 'message' => 'Cet email est déjà utilisé'
             ], 409);
         }
 
-        // Gérer l'image de profil
-        $pathname = 'lolo';
+        // Image de profil
+        $pathname = $user->profile;
         if ($request->hasFile('profile')) {
             $path = $request->file('profile')->store('profiles', 'public');
             $pathname = basename($path);
         }
 
-
-        $typecomp='prestataire';
-        // Créer le prestataire si nécessaire
-        if ($request->type === 'prestataire') {
-           $prestataire= Prestataire::create([
-                'email' => $user->email,
-                'nom' => $user->nom,
-                'prenom' => $user->prenom,
-                'profession' => $request->autre ?? $request->metier,
-                'adresse' => $request->adresse,
-                'numero' => $request->numero,
-                'longitude' => $request->longitude,
-                'latitude' => $request->latitude,
-                'token' => $request->token,
-                'boosted' => false,
-                'whatsapp' => $request->numero,
-                'profile' => $pathname,
-                'typeCompte'=>$typecomp,
-                'password'=>$user->password
-            ]);
-
-            // $user->delete();
+        $profession = null;
+        if ($type === 'prestataire') {
+            $profession = $request->metier === 'Autre' ? $request->autre : ($request->metier ?: $request->autre);
         }
 
-        // Mettre à jour l'utilisateur
-    $user->update([
-        'adresse' => $request->adresse,
-        'longitude' => $request->longitude,
-        'latitude' => $request->latitude,
-        'typeCompte' => $request->type,
-        'numero' => $request->numero ?? '',
-        'profile' => $request->hasFile('profile') ? $pathname : $user->profile,
-        'descriptions' => $user->descriptions ?? '',
-    ]);
+        // Tout ou rien : le compte utilisateur (qui sert à /login) est conservé et complété,
+        // la fiche prestataire n'est créée que pour les travailleurs
+        DB::transaction(function () use ($request, $user, $type, $profession, $pathname) {
+            if ($type === 'prestataire') {
+                Prestataire::create([
+                    'email' => $user->email,
+                    'nom' => $user->nom,
+                    'prenom' => $user->prenom,
+                    'profession' => $profession ?? '',
+                    'adresse' => $request->adresse ?? '',
+                    'numero' => $request->numero,
+                    'longitude' => $request->longitude ?? '',
+                    'latitude' => $request->latitude ?? '',
+                    'token' => $user->remember_token,
+                    'boosted' => false,
+                    'whatsapp' => $request->numero,
+                    'profile' => $pathname ?? '',
+                    'typeCompte' => 'prestataire',
+                    'password' => $user->password,
+                ]);
+            }
 
-    // $prestataire->update([
-    //     'profile'=>$user->profile
-    // ]);
+            $user->update([
+                'adresse' => $request->adresse ?? '',
+                'longitude' => $request->longitude ?? '',
+                'latitude' => $request->latitude ?? '',
+                'typeCompte' => $type,
+                'numero' => $request->numero,
+                'profile' => $pathname,
+                'descriptions' => $user->descriptions ?? '',
+            ]);
+        });
 
-    $user->delete();
+        $payload = $user->fresh()->toArray();
+        $payload['profession'] = $profession;
 
         return response()->json([
             'success' => true,
-            'message' => 'Profil modifié avec succès',
+            'message' => 'Profil complété avec succès',
             'token' => $user->remember_token,
-            'user'=>$prestataire
+            'user' => $payload,
         ], 200);
+    }
+
+    // Génère un code OTP à 4 chiffres (valable 10 min) et l'envoie par e-mail
+    private function generateAndSendOtp(User $user): void
+    {
+        $code = (string) random_int(1000, 9999);
+        Cache::put('otp_' . $user->id, Hash::make($code), now()->addMinutes(10));
+
+        try {
+            Mail::raw(
+                "Bonjour {$user->prenom},\n\nVotre code de vérification Joba est : {$code}\nIl est valable 10 minutes.",
+                fn ($m) => $m->to($user->email)->subject('Votre code de vérification Joba')
+            );
+        } catch (\Throwable $e) {
+            Log::error('Envoi OTP impossible : ' . $e->getMessage());
+        }
+    }
+
+    public function sendOtp(Request $request)
+    {
+        $request->validate(['token' => 'required|string']);
+        $user = User::where('remember_token', $request->token)->first();
+        if (!$user) {
+            return response()->json(['success' => false, 'message' => 'Utilisateur non trouvé.'], 404);
+        }
+
+        $this->generateAndSendOtp($user);
+
+        return response()->json(['success' => true, 'message' => 'Code envoyé à ' . $user->email], 200);
+    }
+
+    public function verifyOtp(Request $request)
+    {
+        $request->validate([
+            'token' => 'required|string',
+            'code' => 'required|digits:4',
+        ]);
+
+        $user = User::where('remember_token', $request->token)->first();
+        if (!$user) {
+            return response()->json(['success' => false, 'message' => 'Utilisateur non trouvé.'], 404);
+        }
+
+        $hash = Cache::get('otp_' . $user->id);
+        if (!$hash) {
+            return response()->json(['success' => false, 'message' => 'Code expiré, demandez-en un nouveau.'], 410);
+        }
+        if (!Hash::check($request->code, $hash)) {
+            return response()->json(['success' => false, 'message' => 'Code incorrect.'], 422);
+        }
+
+        Cache::forget('otp_' . $user->id);
+        $user->forceFill(['email_verified_at' => now()])->save();
+
+        return response()->json(['success' => true, 'message' => 'Compte vérifié', 'token' => $user->remember_token], 200);
     }
 
 public function rating(Request $request)

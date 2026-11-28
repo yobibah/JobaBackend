@@ -10,6 +10,8 @@ Route::post('/registerNex',[UsersController::class,'nextSignup']);
 Route::post('/login',[UsersController::class,'Login']);
 Route::post('/prestataireLogin',[UsersController::class,'prestaLogin']);
 Route::post('/register',[UsersController::class,'register']);
+Route::post('/send-otp',[UsersController::class,'sendOtp']);
+Route::post('/verify-otp',[UsersController::class,'verifyOtp']);
 Route::put('/update',[UsersController::class,'update']);
 
 Route::post('/noting',[UsersController::class,'rating']);
